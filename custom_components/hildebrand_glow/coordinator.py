@@ -468,6 +468,7 @@ class GlowmarktDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             async with self._cumulative_lock:
                 cumulative = await self._load_cumulative()
                 yesterday = datetime.now(UK_TZ).date() - timedelta(days=1)
+                empty_classifiers: list[str] = []
                 for classifier in CUMULATIVE_CLASSIFIERS:
                     if classifier not in self._resources:
                         continue
@@ -515,6 +516,31 @@ class GlowmarktDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         "Backfilled Glowmarkt completed consumption: %s=%s day(s)",
                         classifier,
                         imported_days,
+                    )
+                    if imported_days == 0:
+                        empty_classifiers.append(classifier)
+
+                present = [c for c in CUMULATIVE_CLASSIFIERS if c in self._resources]
+                if present and len(empty_classifiers) == len(present):
+                    # No completed day is available for any resource yet (new
+                    # Bright account, DCC data still arriving, or a transient empty
+                    # API window). Do not persist _backfilled: leave completed False
+                    # so a later poll retries instead of disabling the backfill
+                    # until a manual reset.
+                    _LOGGER.info(
+                        "No completed Glowmarkt consumption days yet for %s; "
+                        "history backfill will retry on a later poll",
+                        ", ".join(empty_classifiers),
+                    )
+                    return
+                if empty_classifiers:
+                    # Some resources imported history. Keep the previous behaviour
+                    # (mark complete) rather than clearing and re-importing their
+                    # statistics on every poll while another resource stays empty.
+                    _LOGGER.warning(
+                        "No completed Glowmarkt consumption days for %s; use "
+                        "Reset imported history once its data is available",
+                        ", ".join(empty_classifiers),
                     )
 
                 cumulative["_backfilled"] = True

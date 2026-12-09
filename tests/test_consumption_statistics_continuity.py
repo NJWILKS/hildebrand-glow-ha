@@ -8,7 +8,10 @@ import pytest
 
 from custom_components.hildebrand_glow import coordinator as coordinator_module
 from custom_components.hildebrand_glow.api import UK_TZ, DailyReading
-from custom_components.hildebrand_glow.const import CLASSIFIER_ELECTRICITY_CONSUMPTION
+from custom_components.hildebrand_glow.const import (
+    CLASSIFIER_ELECTRICITY_CONSUMPTION,
+    CLASSIFIER_GAS_CONSUMPTION,
+)
 from custom_components.hildebrand_glow.consumption_statistics import (
     energy_consumption_statistic_id,
 )
@@ -211,3 +214,100 @@ def test_history_backfill_uses_background_task(hass, monkeypatch) -> None:
     coordinator.start_history_backfill()
 
     assert created == ["hildebrand_glow history backfill"]
+
+
+@pytest.mark.asyncio
+async def test_backfill_with_no_completed_days_is_retried_not_marked_complete(
+    hass,
+    freezer,
+    monkeypatch,
+) -> None:
+    """A new account (or a transient empty window) must not disable backfill."""
+    freezer.move_to("2026-09-08 12:00:00+01:00")
+    readings: dict = {CLASSIFIER_ELECTRICITY_CONSUMPTION: []}
+    api = type(
+        "FakeApi",
+        (),
+        {"get_available_readings": AsyncMock(side_effect=lambda _c: deepcopy(readings))},
+    )()
+    coordinator = _coordinator(hass, api)
+    coordinator._resources = {
+        CLASSIFIER_ELECTRICITY_CONSUMPTION: {"resource_id": "electricity-resource"}
+    }
+    coordinator._store = FakeStore()
+    coordinator._entity_id_for = lambda _classifier: "sensor.legacy_electricity"
+    coordinator._clear_statistics = AsyncMock()
+    coordinator.async_request_refresh = AsyncMock()
+    migrate = AsyncMock(return_value=True)
+    monkeypatch.setattr(coordinator_module, "async_migrate_energy_consumption_statistics", migrate)
+
+    def capture(_hass, _site_id, _commodity, items, *, baseline=0.0):
+        return [], baseline + sum(item.value for item in items)
+
+    monkeypatch.setattr(coordinator_module, "add_consumption_statistics", capture)
+
+    coordinator._backfill_started = True
+    await coordinator._async_backfill_history()
+
+    assert "_backfilled" not in coordinator._store.state
+    assert coordinator._backfill_started is False
+    migrate.assert_not_awaited()
+
+    # Data arrives later: the retry imports it and only then marks completion.
+    readings[CLASSIFIER_ELECTRICITY_CONSUMPTION] = [_complete("2026-09-06", 4.8)]
+    coordinator._backfill_started = True
+    await coordinator._async_backfill_history()
+
+    assert coordinator._store.state["_backfilled"] is True
+    state = coordinator._store.state[CLASSIFIER_ELECTRICITY_CONSUMPTION]
+    assert state["completed_day"] == "2026-09-06"
+    migrate.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_backfill_with_one_empty_resource_still_completes(
+    hass,
+    freezer,
+    monkeypatch,
+) -> None:
+    """A permanently empty second resource must not cause a re-import every poll."""
+    freezer.move_to("2026-09-08 12:00:00+01:00")
+    api = type(
+        "FakeApi",
+        (),
+        {
+            "get_available_readings": AsyncMock(
+                return_value={
+                    CLASSIFIER_ELECTRICITY_CONSUMPTION: [_complete("2026-09-06", 4.8)],
+                    CLASSIFIER_GAS_CONSUMPTION: [],
+                }
+            )
+        },
+    )()
+    coordinator = _coordinator(hass, api)
+    coordinator._resources = {
+        CLASSIFIER_ELECTRICITY_CONSUMPTION: {"resource_id": "electricity-resource"},
+        CLASSIFIER_GAS_CONSUMPTION: {"resource_id": "gas-resource"},
+    }
+    coordinator._store = FakeStore()
+    coordinator._entity_id_for = lambda classifier: f"sensor.legacy_{classifier}"
+    coordinator._clear_statistics = AsyncMock()
+    coordinator.async_request_refresh = AsyncMock()
+    monkeypatch.setattr(
+        coordinator_module,
+        "async_migrate_energy_consumption_statistics",
+        AsyncMock(return_value=True),
+    )
+
+    def capture(_hass, _site_id, _commodity, items, *, baseline=0.0):
+        return [], baseline + sum(item.value for item in items)
+
+    monkeypatch.setattr(coordinator_module, "add_consumption_statistics", capture)
+
+    coordinator._backfill_started = True
+    await coordinator._async_backfill_history()
+
+    assert coordinator._store.state["_backfilled"] is True
+    assert CLASSIFIER_ELECTRICITY_CONSUMPTION in coordinator._store.state
+    assert CLASSIFIER_GAS_CONSUMPTION not in coordinator._store.state
+    assert coordinator._backfill_started is True
