@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.components.recorder import get_instance
@@ -45,6 +45,7 @@ COST_HISTORY_REFRESH_SECONDS = 6 * 60 * 60
 TARIFF_REFRESH_SECONDS = 24 * 60 * 60
 STAT_PRECISION = 6
 RECONCILIATION_WARNING_PENCE = 5.0
+CONSUMPTION_SETTLE_MAX_WAIT_DAYS = 7
 
 COMPONENT_KEYS = {
     "electricity": (
@@ -376,6 +377,35 @@ def _settled_prefix(history: list[CostBreakdown]) -> list[CostBreakdown]:
     return settled
 
 
+def _expected_intervals(day: date) -> int:
+    """Half-hours in a UK-local day: 48, or 46/50 on clock-change days."""
+    start = datetime.combine(day, time.min, tzinfo=UK_TZ)
+    end = datetime.combine(day + timedelta(days=1), time.min, tzinfo=UK_TZ)
+    return int((end.timestamp() - start.timestamp()) // 1800)
+
+
+def _consumption_complete_prefix(
+    history: list[CostBreakdown],
+    consumption: list[DailyReading],
+    today_uk: date,
+) -> list[CostBreakdown]:
+    """Stop at the first day whose PT30M consumption hasn't fully arrived (#26).
+
+    A day still incomplete after CONSUMPTION_SETTLE_MAX_WAIT_DAYS settles anyway.
+    """
+    half_hours = {reading.day: len(reading.intervals) for reading in consumption}
+    settled: list[CostBreakdown] = []
+    for breakdown in history:
+        day = date.fromisoformat(breakdown.day)
+        if (
+            half_hours.get(breakdown.day, 0) < _expected_intervals(day)
+            and (today_uk - day).days <= CONSUMPTION_SETTLE_MAX_WAIT_DAYS
+        ):
+            break
+        settled.append(breakdown)
+    return settled
+
+
 async def _consumption_history(
     coordinator: GlowmarktDataUpdateCoordinator,
     resource_id: str,
@@ -507,6 +537,11 @@ async def _reconcile_locked(
                 consumption_resource["resource_id"],
                 start_uk=start_uk,
             )
+            raw_history = _consumption_complete_prefix(
+                raw_history, consumption, datetime.now(UK_TZ).date()
+            )
+            if not raw_history:
+                continue
 
         history, pricing = price_cost_history(raw_history, consumption, periods)
         _log_pricing_reconciliation(commodity, pricing)
