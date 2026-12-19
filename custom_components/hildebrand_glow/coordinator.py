@@ -475,11 +475,17 @@ class GlowmarktDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     baseline = 0.0
                     last_day: str | None = None
                     readings = history.get(classifier, [])
+                    # Incomplete days after the last complete one are still
+                    # arriving (DCC lags by days); rolling ingestion imports them.
+                    last_complete = max(
+                        (i for i, r in enumerate(readings) if self._reading_is_complete(r)),
+                        default=-1,
+                    )
                     imported_days = 0
-                    for reading in readings:
+                    for index, reading in enumerate(readings):
                         reading_day = date.fromisoformat(reading.day)
                         if not self._reading_is_complete(reading):
-                            if reading_day >= yesterday:
+                            if index > last_complete or reading_day >= yesterday:
                                 _LOGGER.info(
                                     "Deferring incomplete trailing %s PT30M day %s",
                                     classifier,
